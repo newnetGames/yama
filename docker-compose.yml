@@ -1,0 +1,154 @@
+# 阎王生死簿管理系统 — 生产编排
+#
+# 服务：MySQL 8.0 / Redis 7 / FastAPI 后端 / Celery Worker / Celery Beat
+#       / 三个前端 SPA（nginx 静态托管）/ 反向代理 nginx
+#
+# 启动：  docker compose up -d --build
+# 停止：  docker compose down
+# 查看：  http://localhost:${NGINX_HTTP_PORT}   (默认 8080)
+#
+# 说明：project name 设为 yama-prod，避免与本仓库开发用 compose 冲突。
+
+name: yama-prod
+
+# 后端服务共享的环境变量（通过 YAML 锚点复用）
+x-backend-env: &backend-env
+  ENVIRONMENT: production
+  MYSQL_HOST: mysql
+  MYSQL_PORT: "3306"
+  MYSQL_USER: ${MYSQL_USER:-root}
+  MYSQL_PASSWORD: ${MYSQL_PASSWORD:-yama123}
+  MYSQL_DATABASE: ${MYSQL_DATABASE:-yama_db}
+  DATABASE_URL: mysql+aiomysql://${MYSQL_USER:-root}:${MYSQL_PASSWORD:-yama123}@mysql:3306/${MYSQL_DATABASE:-yama_db}
+  REDIS_URL: redis://redis:6379/0
+  CELERY_BROKER_URL: redis://redis:6379/1
+  JWT_SECRET: ${JWT_SECRET:-please-change-this-to-a-strong-random-secret}
+  JWT_ALGORITHM: HS256
+  ACCESS_TOKEN_EXPIRE_MINUTES: "120"
+  REFRESH_TOKEN_EXPIRE_DAYS: "7"
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: yama-prod-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-yama123}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-yama_db}
+    # 不对外暴露端口，仅 docker 网络内部访问，避免与开发库冲突
+    volumes:
+      - mysql-data:/var/lib/mysql
+    command:
+      - --default-authentication-plugin=mysql_native_password
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-p${MYSQL_ROOT_PASSWORD:-yama123}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  redis:
+    image: redis:7
+    container_name: yama-prod-redis
+    restart: unless-stopped
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: yama-prod-api
+    restart: unless-stopped
+    environment: *backend-env
+    # 不暴露宿主机端口，仅经 nginx 反向代理对外（如需调试可取消注释）
+    # ports:
+    #   - "8000:8000"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+
+  celery-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: yama-prod-celery-worker
+    restart: unless-stopped
+    command: celery -A app.tasks.celery_app:celery_app worker --loglevel=info
+    environment: *backend-env
+    depends_on:
+      api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+
+  celery-beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: yama-prod-celery-beat
+    restart: unless-stopped
+    command: celery -A app.tasks.celery_app:celery_app beat --loglevel=info
+    environment: *backend-env
+    depends_on:
+      - celery-worker
+
+  life-app:
+    build:
+      context: ./frontend
+      dockerfile: packages/life-app/Dockerfile
+    container_name: yama-prod-life-app
+    restart: unless-stopped
+    expose:
+      - "80"
+
+  ghost-app:
+    build:
+      context: ./frontend
+      dockerfile: packages/ghost-app/Dockerfile
+    container_name: yama-prod-ghost-app
+    restart: unless-stopped
+    expose:
+      - "80"
+
+  admin-app:
+    build:
+      context: ./frontend
+      dockerfile: packages/admin-app/Dockerfile
+    container_name: yama-prod-admin-app
+    restart: unless-stopped
+    expose:
+      - "80"
+
+  nginx:
+    image: nginx:alpine
+    container_name: yama-prod-nginx
+    restart: unless-stopped
+    ports:
+      - "${NGINX_HTTP_PORT:-8080}:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  mysql-data:
+  redis-data:

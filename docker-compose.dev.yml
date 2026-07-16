@@ -1,0 +1,152 @@
+# 阎王生死簿管理系统 — 开发编排（热重载）
+#
+# 与 docker-compose.yml（生产构建）不同，本文件用于本地开发：
+#   - 后端以 uvicorn --reload 运行，源码挂载，改代码即生效
+#   - 三个前端以 vite dev server 运行（HMR），各自暴露端口
+#   - mysql / redis 暴露宿主机端口，方便用本地客户端调试
+#
+# 启动：  docker compose -f docker-compose.dev.yml up -d
+# 停止：  docker compose -f docker-compose.dev.yml down
+# 日志：  docker compose -f docker-compose.dev.yml logs -f <service>
+#
+# 访问：
+#   life   http://localhost:3001   (代理 /api -> api:8000)
+#   ghost  http://localhost:3002
+#   admin  http://localhost:3003
+#   api    http://localhost:8000
+#
+# 说明：project name 设为 yama-dev，与生产栈（yama-prod）完全隔离。
+
+name: yama-dev
+
+x-backend-env: &backend-env
+  ENVIRONMENT: development
+  MYSQL_HOST: mysql
+  MYSQL_PORT: "3306"
+  MYSQL_USER: ${MYSQL_USER:-root}
+  MYSQL_PASSWORD: ${MYSQL_PASSWORD:-yama123}
+  MYSQL_DATABASE: ${MYSQL_DATABASE:-yama_db}
+  DATABASE_URL: mysql+aiomysql://${MYSQL_USER:-root}:${MYSQL_PASSWORD:-yama123}@mysql:3306/${MYSQL_DATABASE:-yama_db}
+  REDIS_URL: redis://redis:6379/0
+  CELERY_BROKER_URL: redis://redis:6379/1
+  JWT_SECRET: ${JWT_SECRET:-dev-insecure-secret-change-me}
+  JWT_ALGORITHM: HS256
+  ACCESS_TOKEN_EXPIRE_MINUTES: "120"
+  REFRESH_TOKEN_EXPIRE_DAYS: "7"
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: yama-dev-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-yama123}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-yama_db}
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql-dev-data:/var/lib/mysql
+    command:
+      - --default-authentication-plugin=mysql_native_password
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-p${MYSQL_ROOT_PASSWORD:-yama123}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  redis:
+    image: redis:7
+    container_name: yama-dev-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-dev-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: yama-dev-api
+    # 开发模式：热重载 + 源码挂载
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    environment: *backend-env
+    volumes:
+      - ./backend:/app
+    ports:
+      - "8000:8000"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  celery-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: yama-dev-celery-worker
+    # 开发模式：celery 也开启自动重载
+    command: celery -A app.tasks.celery_app:celery_app worker --loglevel=info --autoreload
+    environment: *backend-env
+    volumes:
+      - ./backend:/app
+    depends_on:
+      api:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+
+  life-dev:
+    image: node:20-alpine
+    container_name: yama-dev-life
+    working_dir: /app
+    command: sh -c "corepack enable && pnpm install && pnpm --filter @yama/life-app dev --host 0.0.0.0 --port 3001"
+    environment:
+      VITE_PROXY_TARGET: http://api:8000
+    volumes:
+      - ./frontend:/app
+    ports:
+      - "3001:3001"
+    depends_on:
+      - api
+
+  ghost-dev:
+    image: node:20-alpine
+    container_name: yama-dev-ghost
+    working_dir: /app
+    command: sh -c "corepack enable && pnpm install && pnpm --filter @yama/ghost-app dev --host 0.0.0.0 --port 3002"
+    environment:
+      VITE_PROXY_TARGET: http://api:8000
+    volumes:
+      - ./frontend:/app
+    ports:
+      - "3002:3002"
+    depends_on:
+      - api
+
+  admin-dev:
+    image: node:20-alpine
+    container_name: yama-dev-admin
+    working_dir: /app
+    command: sh -c "corepack enable && pnpm install && pnpm --filter @yama/admin-app dev --host 0.0.0.0 --port 3003"
+    environment:
+      VITE_PROXY_TARGET: http://api:8000
+    volumes:
+      - ./frontend:/app
+    ports:
+      - "3003:3003"
+    depends_on:
+      - api
+
+volumes:
+  mysql-dev-data:
+  redis-dev-data:
